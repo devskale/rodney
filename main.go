@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,6 +34,7 @@ import (
 	"github.com/go-rod/rod/lib/devices"
 	"github.com/go-rod/rod/lib/input"
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -62,9 +64,9 @@ const (
 	// up with 8 headless browsers nobody remembers launching.
 	// Override: RODNEY_MAX_SESSIONS=0 disables the cap.
 	maxSessions = 6
-	scopeAuto   scopeMode = iota // auto-detect: local if .rodney/state.json exists in cwd, else global
-	scopeLocal                   // force local (./.rodney/)
-	scopeGlobal                  // force global (~/.rodney/)
+	scopeAuto            scopeMode = iota // auto-detect: local if .rodney/state.json exists in cwd, else global
+	scopeLocal                          // force local (./.rodney/)
+	scopeGlobal                         // force global (~/.rodney/)
 )
 
 // activeStateDir is set once at startup based on --local/--global flags.
@@ -1378,6 +1380,22 @@ func cmdStart(args []string) {
 		l = l.Bin(bin)
 	} else if sysBin, has := launcher.LookPath(); has {
 		l = l.Bin(sysBin)
+	}
+
+	// macOS app-mode headless (fork skale): macOS Automatic Termination
+	// (loginwindow TAL) force-quits windowless Chrome 30–76 s after launch —
+	// Chrome stable 156 regression, verified 2026-11-05 (issue
+	// rodney-chrome-exit-mid-session). A real window — even a tiny one parked
+	// far offscreen — makes Chrome ineligible for automatic termination, so on
+	// darwin "headless" runs as --app with an offscreen window instead of
+	// --headless. CDP behaves identically (verified: 156.0.8078.81, 180 s+
+	// stable, full DevTools protocol). Override: RODNEY_TRUE_HEADLESS=1
+	// restores plain --headless (for CI containers where a window cannot be
+	// created, or to reproduce the kill).
+	if headless && runtime.GOOS == "darwin" && os.Getenv("RODNEY_TRUE_HEADLESS") == "" {
+		l = l.Delete(flags.Headless).
+			Delete("no-startup-window"). // the app window must open — it IS the TAL protection
+			Set("app", "about:blank")
 	}
 
 	// Detect authenticated proxy and launch helper if needed

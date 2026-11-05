@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/go-rod/rod/lib/devices"
 	"github.com/go-rod/rod/lib/input"
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -68,6 +70,15 @@ func TestMain(m *testing.M) {
 		Headless(true).
 		Leakless(false).
 		UserDataDir(filepath.Join(testDataDir, "chrome-data"))
+
+	// Same macOS TAL fix as cmdStart (issue rodney-chrome-exit-mid-session):
+	// plain --headless Chrome gets force-quit by loginwindow after 30-76 s,
+	// killing the suite mid-run. Offscreen --app window instead.
+	if runtime.GOOS == "darwin" && os.Getenv("RODNEY_TRUE_HEADLESS") == "" {
+		l = l.Delete(flags.Headless).
+			Delete("no-startup-window"). // the app window must open — it IS the TAL protection
+			Set("app", "about:blank")
+	}
 
 	if bin := os.Getenv("ROD_CHROME_BIN"); bin != "" {
 		l = l.Bin(bin)
