@@ -69,6 +69,12 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 
+	// Sweep leftovers of a KILLED previous run: `kill -9 go test` skips every
+	// defer, so its $TMPDIR/rodney-test-* dir (chrome-data + chrome.pid) stays.
+	// Nine of those were found on 2026-12-06. Rule from rodney itself: the next
+	// start is the natural collection point. Only dirs whose PID is dead.
+	sweepDeadTestDirs()
+
 	// Chrome launches LAZILY: the first test that touches browserOf()() or
 	// serverOf()() calls startTestEnv(). A `go test -run TestExtractScopeArgs`
 	// (pure function) no longer opens a browser — the thing that blocked the
@@ -95,7 +101,11 @@ func startTestEnv() {
 	})
 }
 
-func requireBrowser(t testing.TB) *rod.Browser {
+// tb is THE way tests get the browser. In -short it t.Skip()s before any
+// launch — the only honest skip in Go (there is no skip-via-panic). Every
+// browser test calls tb(t); nothing outside TestMain calls browserOf().
+func tb(t testing.TB) *rod.Browser {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("browser test skipped in -short mode")
 	}
@@ -339,7 +349,7 @@ func handleEmpty(w http.ResponseWriter, r *http.Request) {
 
 func navigateTo(t *testing.T, path string) *rod.Page {
 	t.Helper()
-	page := browserOf().MustPage(serverOf().URL + path)
+	page := tb(t).MustPage(serverOf().URL + path)
 	page.MustWaitLoad()
 	t.Cleanup(func() { page.MustClose() })
 	return page
@@ -1515,7 +1525,7 @@ func TestGeo_OverridesGeolocation(t *testing.T) {
 	// Grant geolocation permission first
 	err = (proto.BrowserGrantPermissions{
 		Permissions: []proto.BrowserPermissionType{"geolocation"},
-	}).Call(browserOf())
+	}).Call(tb(t))
 	if err != nil {
 		t.Fatalf("grant permission failed: %v", err)
 	}
@@ -1548,7 +1558,7 @@ func TestGeo_DifferentLocation(t *testing.T) {
 
 	err = (proto.BrowserGrantPermissions{
 		Permissions: []proto.BrowserPermissionType{"geolocation"},
-	}).Call(browserOf())
+	}).Call(tb(t))
 	if err != nil {
 		t.Fatalf("grant permission failed: %v", err)
 	}
@@ -3000,7 +3010,7 @@ func TestStopVideo_DetectsGIFExtension(t *testing.T) {
 // TestMockResponse verifies that a hijack router installed on a page can
 // serve a canned response for a matching request, overriding the real server.
 func TestMockResponse(t *testing.T) {
-	page := browserOf().MustPage(serverOf().URL + "/empty")
+	page := tb(t).MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() { page.MustClose() })
 	// Chrome 155: Fetch.enable issued while the navigation is still committing
 	// is silently dropped for that frame (the renderer's URLLoaderFactory is
@@ -3040,7 +3050,7 @@ func TestMockResponse(t *testing.T) {
 // TestMockMethodFilter verifies that a mock only applies when the request
 // method matches, and other methods pass through to the real server.
 func TestMockMethodFilter(t *testing.T) {
-	page := browserOf().MustPage(serverOf().URL + "/empty")
+	page := tb(t).MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() { page.MustClose() })
 	page.MustWaitLoad() // Chrome 155 commit race, see TestMockResponse
 
@@ -3087,7 +3097,7 @@ func TestMockMethodFilter(t *testing.T) {
 // TestBlockRequest verifies that a fail-on-match handler blocks the request
 // client-side so the real server is never reached.
 func TestBlockRequest(t *testing.T) {
-	page := browserOf().MustPage(serverOf().URL + "/empty")
+	page := tb(t).MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() { page.MustClose() })
 
 	router := page.HijackRequests()
@@ -3296,9 +3306,9 @@ func TestPagesPatternLive(t *testing.T) {
 
 	urlA := serverOf().URL + "/dash-alpha"
 	urlB := serverOf().URL + "/dash-beta"
-	pageA := browserOf().MustPage(urlA)
+	pageA := tb(t).MustPage(urlA)
 	t.Cleanup(func() { pageA.MustClose() })
-	pageB := browserOf().MustPage(urlB)
+	pageB := tb(t).MustPage(urlB)
 	t.Cleanup(func() { pageB.MustClose() })
 	pageA.MustWaitLoad()
 	pageB.MustWaitLoad()
@@ -3306,7 +3316,7 @@ func TestPagesPatternLive(t *testing.T) {
 	// expected original index of pageA (pages list order — other tests may
 	// have left pages open, so resolve dynamically)
 	idxA := -1
-	pages, err := browserOf().Pages()
+	pages, err := tb(t).Pages()
 	if err != nil {
 		t.Fatalf("list pages: %v", err)
 	}
@@ -3408,16 +3418,16 @@ func TestOpenReuseLive(t *testing.T) {
 	}
 
 	deepURL := serverOf().URL + "/reuse/deep/page"
-	deep := browserOf().MustPage(deepURL)
+	deep := tb(t).MustPage(deepURL)
 	t.Cleanup(func() { deep.MustClose() })
-	other := browserOf().MustPage(serverOf().URL + "/form")
+	other := tb(t).MustPage(serverOf().URL + "/form")
 	t.Cleanup(func() { other.MustClose() })
 	deep.MustWaitLoad()
 	other.MustWaitLoad()
 
 	// resolve deep's index in the pages list (targets order)
 	deepIdx := -1
-	pages, err := browserOf().Pages()
+	pages, err := tb(t).Pages()
 	if err != nil {
 		t.Fatalf("list pages: %v", err)
 	}
@@ -3710,13 +3720,13 @@ func TestConsoleCollectorLive(t *testing.T) {
 // target ID even as indices shift, and closing one adjusts the active index.
 func TestPagesByTargetID(t *testing.T) {
 	// Open three pages
-	p1 := browserOf().MustPage("about:blank")
+	p1 := tb(t).MustPage("about:blank")
 	t.Cleanup(func() { p1.MustClose() })
-	p2 := browserOf().MustPage("about:blank") // closed inside the test
-	p3 := browserOf().MustPage("about:blank")
+	p2 := tb(t).MustPage("about:blank") // closed inside the test
+	p3 := tb(t).MustPage("about:blank")
 	t.Cleanup(func() { p3.MustClose() })
 
-	pages, err := browserOf().Pages()
+	pages, err := tb(t).Pages()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3737,7 +3747,7 @@ func TestPagesByTargetID(t *testing.T) {
 	// Close the middle page, verify the last page is still findable by its
 	// stable target ID despite the index shift
 	p2.MustClose()
-	pages, err = browserOf().Pages()
+	pages, err = tb(t).Pages()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3755,10 +3765,10 @@ func TestPagesByTargetID(t *testing.T) {
 // logic from cmdClosePage: closing a page BEFORE the active one shifts the
 // active index down; closing the active one falls back to an adjacent page.
 func TestClosePageActiveIndexAdjust(t *testing.T) {
-	p1 := browserOf().MustPage("about:blank") // closed inside the test
-	p2 := browserOf().MustPage("about:blank")
+	p1 := tb(t).MustPage("about:blank") // closed inside the test
+	p2 := tb(t).MustPage("about:blank")
 	t.Cleanup(func() { p2.MustClose() })
-	p3 := browserOf().MustPage("about:blank") // closed inside the test
+	p3 := tb(t).MustPage("about:blank") // closed inside the test
 
 	// NB: CDP Target.getTargets order is NOT guaranteed to be creation order
 	// nor stable across calls (flaky with system Chrome 155 — found while
@@ -3767,7 +3777,7 @@ func TestClosePageActiveIndexAdjust(t *testing.T) {
 	// not index arithmetic across two snapshots. The index-shift logic itself
 	// lives in cmdClosePage and operates on ONE snapshot, where it is sound.
 	hasTarget := func(tid proto.TargetTargetID) bool {
-		pages, err := browserOf().Pages()
+		pages, err := tb(t).Pages()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3779,7 +3789,7 @@ func TestClosePageActiveIndexAdjust(t *testing.T) {
 		return false
 	}
 
-	before, _ := browserOf().Pages()
+	before, _ := tb(t).Pages()
 	if !hasTarget(p1.TargetID) || !hasTarget(p3.TargetID) {
 		t.Fatal("p1/p3 not found before close")
 	}
@@ -3800,7 +3810,7 @@ func TestClosePageActiveIndexAdjust(t *testing.T) {
 	if !hasTarget(p2.TargetID) {
 		t.Fatal("p2 not found after closing p1 and p3")
 	}
-	after, _ := browserOf().Pages()
+	after, _ := tb(t).Pages()
 	if len(after) != len(before)-2 {
 		t.Errorf("page count %d after closes, want %d", len(after), len(before)-2)
 	}
@@ -4037,7 +4047,7 @@ func TestPairRequestEntries(t *testing.T) {
 // TestDialogArmFirst verifies the arm-first dialog pattern: handler armed on
 // a fresh connection BEFORE the dialog opens, dialog handled, page unblocked.
 func TestDialogArmFirst(t *testing.T) {
-	page := browserOf().MustPage(serverOf().URL + "/empty")
+	page := tb(t).MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() {
 		// Guarded close: after cross-connection dialog handling, the page
 		// context may be canceled — tolerate close failures here.
@@ -4091,7 +4101,7 @@ func TestDialogArmFirst(t *testing.T) {
 
 // TestScreenshotFullPage verifies full-page capture is taller than viewport.
 func TestScreenshotFullPage(t *testing.T) {
-	page := browserOf().MustPage(serverOf().URL + "/empty")
+	page := tb(t).MustPage(serverOf().URL + "/empty")
 	page.MustWaitLoad()
 	t.Cleanup(func() { page.MustClose() })
 	page.MustEval(`() => { document.body.style.height = '3000px'; return true; }`)
@@ -4133,7 +4143,7 @@ func TestRequestCollectorLive(t *testing.T) {
 		t.Skip("cannot resolve test binary")
 	}
 	// Fresh page; collector subscribes to its target BEFORE navigation
-	page := browserOf().MustPage("about:blank")
+	page := tb(t).MustPage("about:blank")
 	t.Cleanup(func() { page.MustClose() })
 	cmd := exec.Command(exe, "-test.run=TestRequestCollectorLive", "--",
 		"_requests", testBrowserURL, string(page.TargetID), logPath)
@@ -4431,7 +4441,7 @@ func TestDragRealMouse(t *testing.T) {
 }
 
 func TestOnloadEvalOnNewDocument(t *testing.T) {
-	page := browserOf().MustPage("about:blank")
+	page := tb(t).MustPage("about:blank")
 	t.Cleanup(func() { page.MustClose() })
 	_, err := page.EvalOnNewDocument(`window.__onloadRan = true`)
 	if err != nil {
@@ -4450,7 +4460,7 @@ func TestOnloadEvalOnNewDocument(t *testing.T) {
 
 func TestWaitPageDetectsNew(t *testing.T) {
 	page := navigateTo(t, "/empty")
-	before, _ := browserOf().Pages()
+	before, _ := tb(t).Pages()
 	known := map[proto.TargetTargetID]bool{}
 	for _, p := range before {
 		known[p.TargetID] = true
@@ -4461,7 +4471,7 @@ func TestWaitPageDetectsNew(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	var found *rod.Page
 	for time.Now().Before(deadline) {
-		pages, _ := browserOf().Pages()
+		pages, _ := tb(t).Pages()
 		for _, p := range pages {
 			if !known[p.TargetID] {
 				found = p
@@ -4497,7 +4507,7 @@ func TestWaitRequestIdleExclude(t *testing.T) {
 }
 
 func TestHTMLFullIncludesIframe(t *testing.T) {
-	page := browserOf().MustPage(serverOf().URL + "/empty")
+	page := tb(t).MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() { page.MustClose() })
 	page.MustEval(`() => {
 		const f = document.createElement('iframe');
@@ -4950,5 +4960,22 @@ func TestParseFlagSetAnywhere_DoubleDashSeparator(t *testing.T) {
 	}
 	if len(pos) != 2 || pos[0] != "--not-a-flag" || pos[1] != "body" {
 		t.Errorf("positionals = %v, want [--not-a-flag body]", pos)
+	}
+}
+
+// sweepDeadTestDirs removes rodney-test-* temp dirs whose chrome.pid no
+// longer answers. Never a live one (a parallel suite run keeps its dir).
+func sweepDeadTestDirs() {
+	dirs, _ := filepath.Glob(filepath.Join(os.TempDir(), "rodney-test-*"))
+	for _, d := range dirs {
+		if !isDir(d) {
+			continue // the fixture html is a file, not a leak
+		}
+		if pidb, err := os.ReadFile(filepath.Join(d, "chrome.pid")); err == nil {
+			if pid, err := strconv.Atoi(string(pidb)); err == nil && processAlive(pid) {
+				continue // live parallel run
+			}
+		}
+		_ = os.RemoveAll(d)
 	}
 }
