@@ -14,8 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -74,10 +74,15 @@ func TestMain(m *testing.M) {
 	// Same macOS TAL fix as cmdStart (issue rodney-chrome-exit-mid-session):
 	// plain --headless Chrome gets force-quit by loginwindow after 30-76 s,
 	// killing the suite mid-run. Offscreen --app window instead.
+	appMode := false
 	if runtime.GOOS == "darwin" && os.Getenv("RODNEY_TRUE_HEADLESS") == "" {
+		appMode = true
 		l = l.Delete(flags.Headless).
 			Delete("no-startup-window"). // the app window must open — it IS the TAL protection
-			Set("app", "about:blank")
+			Set("app", "about:blank").
+			// park it: minimized from the first frame, so a 200-test suite
+			// never flashes 200 windows onto the user's screen
+			Set("window-position", "-32000,-32000")
 	}
 
 	if bin := os.Getenv("ROD_CHROME_BIN"); bin != "" {
@@ -91,6 +96,16 @@ func TestMain(m *testing.M) {
 
 	u := l.MustLaunch()
 	browser := rod.New().ControlURL(u).MustConnect()
+	if appMode {
+		// minimize from the first moment we have a page — the window exists
+		// (TAL protection), but never shows on screen during a test run
+		min := proto.BrowserWindowStateMinimized
+		if pages, err := browser.Pages(); err == nil {
+			for _, pg := range pages {
+				_ = pg.SetWindow(&proto.BrowserBounds{WindowState: min})
+			}
+		}
+	}
 
 	// Record the test browser PID so leaked instances are attributable (and
 	// sweepable) even when the test process dies before cleanup runs.

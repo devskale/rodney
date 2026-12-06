@@ -22,9 +22,9 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,7 +44,7 @@ var helpText string
 // version is the devskale fork version. Overridable via -ldflags "-X main.version=..."
 // for tagged releases, but the default keeps fork builds distinguishable from
 // upstream (which reports plain "dev").
-var version = "0.13.0" // devskale fork
+var version = "0.13.1" // devskale fork
 
 // scopeMode determines whether to use a local or global state directory.
 type scopeMode int
@@ -63,10 +63,10 @@ const (
 	// at 100-500 MB RAM, and unbounded parallel sessions are how a machine ends
 	// up with 8 headless browsers nobody remembers launching.
 	// Override: RODNEY_MAX_SESSIONS=0 disables the cap.
-	maxSessions = 6
-	scopeAuto            scopeMode = iota // auto-detect: local if .rodney/state.json exists in cwd, else global
-	scopeLocal                          // force local (./.rodney/)
-	scopeGlobal                         // force global (~/.rodney/)
+	maxSessions           = 6
+	scopeAuto   scopeMode = iota // auto-detect: local if .rodney/state.json exists in cwd, else global
+	scopeLocal                   // force local (./.rodney/)
+	scopeGlobal                  // force global (~/.rodney/)
 )
 
 // activeStateDir is set once at startup based on --local/--global flags.
@@ -125,8 +125,8 @@ func resolveStateDir(mode scopeMode, workingDir string) string {
 
 // State persisted between CLI invocations
 type State struct {
-	DebugURL        string            `json:"debug_url"`
-	ChromePID       int               `json:"chrome_pid"`
+	DebugURL  string `json:"debug_url"`
+	ChromePID int    `json:"chrome_pid"`
 	// StartedAt is the unix-second timestamp of the launch that created this
 	// state. It is the anchor for the orphan TTL: a browser whose state is older
 	// than the TTL is swept even when its PID is still alive (a hung Chrome that
@@ -440,6 +440,9 @@ var commandUsage = map[string]string{
 	"connect":        "rodney connect <host:port>",
 	"stop":           "rodney stop",
 	"status":         "rodney status",
+	"watch":          "rodney watch",
+	"unwatch":        "rodney unwatch",
+	"sessions":       "rodney sessions [prune]",
 	"open":           "rodney open <url> [--reuse]",
 	"back":           "rodney back",
 	"forward":        "rodney forward",
@@ -545,6 +548,14 @@ var commandHelp = map[string]cmdHelpEntry{
 		Desc: "Shut down Chrome, the auth proxy, the console collector; clear session state.", Examples: []string{"rodney stop"}},
 	"status": {Group: "Browser lifecycle", Usage: "rodney status",
 		Desc: "Show browser status: running, debug URL, active page, current URL.", Examples: []string{"rodney status"}},
+	"watch": {Group: "Browser lifecycle", Usage: "rodney watch",
+		Desc:     "Bring this session's window on screen (macOS app-mode sessions start minimized so agents never disturb you). Runtime decision — no launch flag needed.",
+		Examples: []string{"rodney watch", "rodney --session perf watch"}},
+	"unwatch": {Group: "Browser lifecycle", Usage: "rodney unwatch",
+		Desc: "Minimize the window again (Dock, no screen, no focus; TAL-safe).", Examples: []string{"rodney unwatch"}},
+	"sessions": {Group: "Browser lifecycle", Usage: "rodney sessions [prune]",
+		Desc:     "List all named sessions (alive/dead, PID, age). `prune` removes dirs of dead sessions — never a live one.",
+		Examples: []string{"rodney sessions", "rodney sessions prune"}},
 
 	// --- Navigation ---
 	"open": {Group: "Navigation", Usage: "rodney open <url> [--reuse]",
@@ -995,6 +1006,12 @@ func main() {
 		cmdStop(args)
 	case "status":
 		cmdStatus(args)
+	case "watch":
+		cmdWatch(args)
+	case "unwatch":
+		cmdUnwatch(args)
+	case "sessions":
+		cmdSessions(args)
 	case "open":
 		cmdOpen(args)
 	case "back":
@@ -1310,15 +1327,16 @@ func cmdStart(args []string) {
 		}
 	}
 	if maxSess > 0 && sessionName != "" {
-		if existing, _ := filepath.Glob(filepath.Join(homeDir(), ".rodney-sessions", "*")); len(existing) >= maxSess {
-			var names []string
-			for _, d := range existing {
-				if _, err := os.Stat(filepath.Join(d, "state.json")); err == nil {
-					names = append(names, filepath.Base(d))
-				}
+		// Count LIVE sessions (Chrome PID answers), not session dirs: dirs
+		// outlive their browser, and 50 dead dirs must not lock out a new start.
+		if live := liveSessionStates(); len(live) >= maxSess {
+			names := make([]string, 0, len(live))
+			for n := range live {
+				names = append(names, n)
 			}
+			sort.Strings(names)
 			fatal("refusing to start session %q: %d of %d session slots in use (%s). Stop one first: rodney --session <name> stop — or raise the cap: RODNEY_MAX_SESSIONS=%d",
-				sessionName, len(names), maxSess, strings.Join(names, ", "), maxSess+1)
+				sessionName, len(live), maxSess, strings.Join(names, ", "), maxSess+1)
 		}
 	}
 
@@ -1392,7 +1410,9 @@ func cmdStart(args []string) {
 	// stable, full DevTools protocol). Override: RODNEY_TRUE_HEADLESS=1
 	// restores plain --headless (for CI containers where a window cannot be
 	// created, or to reproduce the kill).
+	appModeWindow := false
 	if headless && runtime.GOOS == "darwin" && os.Getenv("RODNEY_TRUE_HEADLESS") == "" {
+		appModeWindow = true
 		l = l.Delete(flags.Headless).
 			Delete("no-startup-window"). // the app window must open — it IS the TAL protection
 			Set("app", "about:blank")
@@ -1453,6 +1473,15 @@ func cmdStart(args []string) {
 
 	if err := saveState(state); err != nil {
 		fatal("failed to save state: %v", err)
+	}
+
+	// Hidden by default (fork skale): the app-mode window is the TAL
+	// protection, not a feature — minimize it right after launch so agents
+	// never take screen or focus. `rodney watch` brings it back on demand.
+	if appModeWindow {
+		if err := minimizeLaunchedWindow(debugURL); err != nil {
+			fmt.Fprintf(os.Stderr, "note: window not minimized: %v (rodney watch/unwatch may not work)\n", err)
+		}
 	}
 
 	fmt.Printf("Chrome started (PID %d)\n", pid)
