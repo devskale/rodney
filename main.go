@@ -443,6 +443,7 @@ var commandUsage = map[string]string{
 	"watch":          "rodney watch",
 	"unwatch":        "rodney unwatch",
 	"sessions":       "rodney sessions [prune]",
+	"login":          "rodney login save|load|list|drop <name>",
 	"open":           "rodney open <url> [--reuse]",
 	"back":           "rodney back",
 	"forward":        "rodney forward",
@@ -556,6 +557,9 @@ var commandHelp = map[string]cmdHelpEntry{
 	"sessions": {Group: "Browser lifecycle", Usage: "rodney sessions [prune]",
 		Desc:     "List all named sessions (alive/dead, PID, age). `prune` removes dirs of dead sessions — never a live one.",
 		Examples: []string{"rodney sessions", "rodney sessions prune"}},
+	"login": {Group: "Cookies", Usage: "rodney login save|load|list|drop <name>",
+		Desc:     "Portable login state: save/restore cookies + localStorage of this session as a named file (<stateDir>/logins/<name>.json, 0600). Log in once, reuse in CI, on another Mac, in a fresh --incognito. Files hold live tokens — never print them.",
+		Examples: []string{"rodney login save klark0", "rodney login load klark0", "rodney login list", "rodney login drop klark0"}},
 
 	// --- Navigation ---
 	"open": {Group: "Navigation", Usage: "rodney open <url> [--reuse]",
@@ -1012,6 +1016,8 @@ func main() {
 		cmdUnwatch(args)
 	case "sessions":
 		cmdSessions(args)
+	case "login":
+		cmdLogin(args)
 	case "open":
 		cmdOpen(args)
 	case "back":

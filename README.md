@@ -64,13 +64,38 @@ scripts and agents that need to know what rodney can do.
 ### Start/stop the browser
 
 ```bash
-rodney start              # Launch headless Chrome
+rodney start              # Launch headless Chrome (hidden — see below)
 rodney start --show       # Launch with visible browser window
 rodney start --insecure   # Launch with TLS errors ignored (-k shorthand)
 rodney connect host:9222  # Connect to existing Chrome on remote debug port
 rodney status             # Show browser info and active page
 rodney stop               # Shut down Chrome
+rodney watch              # Bring the session's window on screen
+rodney unwatch            # Hide it again (minimized)
+rodney sessions           # List all named sessions (alive/dead, pid, age)
+rodney sessions prune     # Remove dirs of dead sessions — never a live one
 ```
+
+On macOS "headless" is a real window in app mode (the TAL protection — see
+`main.go`), and that window starts **minimized**: it exists, lives in the Dock,
+takes no screen and no focus, so agents running rodney all day never disturb
+you. `watch` brings it back when you want to look — a runtime decision, not a
+launch flag. Offscreen parking is NOT used: the macOS window manager clamps
+`--window-position=-32000` to `-460`, verified 2026-12-06.
+
+### Named sessions
+
+```bash
+rodney --session perf start            # own Chrome + own state (~/.rodney-sessions/perf/)
+rodney --session perf open https://x   # every command takes --session first
+rodney --session perf stop
+```
+
+Parallel sessions never step on each other's active page or Chrome. Without
+`--session` everything shares ONE global browser — two agents driving it
+interfere, and one agent's `stop` kills the other's work. Agents should always
+name their session. The cap (`RODNEY_MAX_SESSIONS`, default 6) counts LIVE
+sessions, not dirs; `sessions prune` clears the dirs dead ones leave behind.
 
 ### Navigate
 
@@ -369,6 +394,23 @@ rodney open --global https://example.com
 
 Add `.rodney/` to your `.gitignore` to keep session state out of version control.
 
+### Save and restore logins
+
+```bash
+rodney login save klark0     # cookies + localStorage of this session → named file
+rodney login load klark0     # push them back (CI box, second Mac, fresh --incognito)
+rodney login list            # names, date, cookie counts, domains — never values
+rodney login drop klark0     # remove the file
+```
+
+A session's profile already keeps cookies across `stop`, but that state is
+bound to one machine and one profile dir. `login` makes it a **portable,
+named artifact**: log in once (MFA, SSO, consent walls), reuse everywhere.
+Files live in `<stateDir>/logins/<name>.json`, mode `0600` — they hold live
+session tokens, so nothing ever prints them. Browser-wide via
+`Storage.getCookies/setCookies`; localStorage is written per origin by a
+short-lived page of that origin (storage is origin-bound).
+
 ### Shell scripting examples
 
 ```bash
@@ -572,6 +614,9 @@ The tool uses the [rod](https://github.com/go-rod/rod) Go library which communic
 | `connect` | `<host:port>` | Connect to existing Chrome on remote debug port |
 | `stop` | | Shut down Chrome |
 | `status` | | Show browser status |
+| `watch` / `unwatch` | | Show / hide (minimize) the session window |
+| `sessions` | `[prune]` | List named sessions; `prune` removes dead dirs |
+| `login` | `save\|load\|list\|drop <name>` | Portable login state (cookies + localStorage) |
 | `open` | `<url>` | Navigate to URL |
 | `back` | | Go back in history |
 | `forward` | | Go forward in history |
