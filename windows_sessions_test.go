@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -108,5 +109,44 @@ func TestResolveSessionName(t *testing.T) {
 	t.Setenv("RODNEY_SESSION", "")
 	if got := resolveSessionName(""); got != "" {
 		t.Errorf("no flag, no env → global, got %q", got)
+	}
+}
+
+// TestPruneDeadSessionDirs_IsPureAndSafe: the GC helper removes dead dirs,
+// never live ones, returns the count — and cmdStart calls it (the "next
+// start is the natural collection point" rule, same as sweepOrphans).
+func TestPruneDeadSessionDirs_IsPureAndSafe(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root := filepath.Join(home, ".rodney-sessions")
+	for _, n := range []string{"alive", "dead-a", "dead-b"} {
+		d := filepath.Join(root, n)
+		_ = os.MkdirAll(filepath.Join(d, "chrome-data"), 0755)
+		pid := 0
+		if n == "alive" {
+			pid = os.Getpid()
+		}
+		b, _ := json.Marshal(State{ChromePID: pid})
+		_ = os.WriteFile(filepath.Join(d, "state.json"), b, 0644)
+	}
+	if got := pruneDeadSessionDirs(); got != 2 {
+		t.Errorf("want 2 pruned, got %d", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "dead-a")); !os.IsNotExist(err) {
+		t.Errorf("dead-a must be gone")
+	}
+	if _, err := os.Stat(filepath.Join(root, "alive")); err != nil {
+		t.Errorf("alive must survive: %v", err)
+	}
+	if got := pruneDeadSessionDirs(); got != 0 {
+		t.Errorf("idempotent: second run must prune 0, got %d", got)
+	}
+	// cmdStart must call it — the structural half of the rule
+	src, _ := os.ReadFile("main.go")
+	startFn := string(src[strings.Index(string(src), "func cmdStart("):])
+	startFn = startFn[:strings.Index(startFn, "\nfunc ")]
+	iSweep, iPrune := strings.Index(startFn, "sweepOrphans()"), strings.Index(startFn, "pruneDeadSessionDirs()")
+	if iSweep < 0 || iPrune < 0 || iPrune < iSweep {
+		t.Errorf("cmdStart must call pruneDeadSessionDirs() after sweepOrphans() (sweep@%d prune@%d)", iSweep, iPrune)
 	}
 }

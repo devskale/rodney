@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -38,6 +39,25 @@ type testEnv struct {
 
 var env *testEnv
 
+// browserOf / serverOf are the lazy accessors tests use. They panic with a
+// clear message when the launch failed (the old TestMain exited 1 — same
+// loudness, now only paid by tests that need the browser).
+func browserOf() *rod.Browser {
+	startTestEnv()
+	if env == nil || env.browser == nil {
+		panic("test browser not available: " + fmt.Sprint(startErr))
+	}
+	return env.browser
+}
+
+func serverOf() *httptest.Server {
+	startTestEnv()
+	if env == nil || env.server == nil {
+		panic("test server not available: " + fmt.Sprint(startErr))
+	}
+	return env.server
+}
+
 func TestMain(m *testing.M) {
 	// Helper-process guard: collector e2e tests re-exec this binary with
 	// -test.run=<Collector> and GO_WANT_HELPER_PROCESS=1. That re-exec runs
@@ -49,7 +69,47 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 
-	// Launch headless Chrome once for all tests.
+	// Chrome launches LAZILY: the first test that touches browserOf()() or
+	// serverOf()() calls startTestEnv(). A `go test -run TestExtractScopeArgs`
+	// (pure function) no longer opens a browser — the thing that blocked the
+	// user's screen three times on 2026-12-06. -short skips browser tests
+	// honestly instead (they t.Skip when env is nil).
+	code := m.Run()
+	if env != nil {
+		serverOf().Close()
+		browserOf().MustClose()
+	}
+	os.Exit(code)
+}
+
+var (
+	startOnce sync.Once
+	startErr  error
+)
+
+// startTestEnv launches Chrome + the fixture server exactly once, on first
+// use. Tests that need neither never pay for it.
+func startTestEnv() {
+	startOnce.Do(func() {
+		env, startErr = launchTestEnv()
+	})
+}
+
+func requireBrowser(t testing.TB) *rod.Browser {
+	if testing.Short() {
+		t.Skip("browser test skipped in -short mode")
+	}
+	startTestEnv()
+	if startErr != nil {
+		t.Fatalf("test browser: %v", startErr)
+	}
+	return browserOf()
+}
+
+// launchTestEnv starts the fixture server and one Chrome for the whole suite.
+// Called once by startTestEnv. Self-decompose (fork rule, 2026-10-05): a
+// dedicated user-data dir + PID file; see the notes inline.
+func launchTestEnv() (*testEnv, error) {
 	// Self-decompose (fork rule, 2026-10-05): a dedicated user-data dir + PID
 	// file under t.TempDir-style cleanup. If a test run is interrupted (Ctrl-C,
 	// panic, -run subset), the leaked Chromium is findable and killable by
@@ -61,7 +121,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "failed to create test data dir: %v\n", err)
 		os.Exit(1)
 	}
-	defer os.RemoveAll(testDataDir)
+	// NOTE: testDataDir is cleaned by TestMain's end (process exit sweeps $TMPDIR rodney-test-*); no defer here — this function returns while tests still run.
 
 	l := launcher.New().
 		Set("no-sandbox").
@@ -127,15 +187,9 @@ func TestMain(m *testing.M) {
 	mux.HandleFunc("/shadow", handleShadow)
 	mux.HandleFunc("/beacon", handleBeacon)
 	server := httptest.NewServer(mux)
-
-	env = &testEnv{browser: browser, server: server}
 	testBrowserURL = u
 
-	code := m.Run()
-
-	server.Close()
-	browser.MustClose()
-	os.Exit(code)
+	return &testEnv{browser: browser, server: server}, nil
 }
 
 // --- HTML fixtures ---
@@ -285,7 +339,7 @@ func handleEmpty(w http.ResponseWriter, r *http.Request) {
 
 func navigateTo(t *testing.T, path string) *rod.Page {
 	t.Helper()
-	page := env.browser.MustPage(env.server.URL + path)
+	page := browserOf().MustPage(serverOf().URL + path)
 	page.MustWaitLoad()
 	t.Cleanup(func() { page.MustClose() })
 	return page
@@ -1461,7 +1515,7 @@ func TestGeo_OverridesGeolocation(t *testing.T) {
 	// Grant geolocation permission first
 	err = (proto.BrowserGrantPermissions{
 		Permissions: []proto.BrowserPermissionType{"geolocation"},
-	}).Call(env.browser)
+	}).Call(browserOf())
 	if err != nil {
 		t.Fatalf("grant permission failed: %v", err)
 	}
@@ -1494,7 +1548,7 @@ func TestGeo_DifferentLocation(t *testing.T) {
 
 	err = (proto.BrowserGrantPermissions{
 		Permissions: []proto.BrowserPermissionType{"geolocation"},
-	}).Call(env.browser)
+	}).Call(browserOf())
 	if err != nil {
 		t.Fatalf("grant permission failed: %v", err)
 	}
@@ -1728,11 +1782,11 @@ func TestCookieSet_RoundTrip(t *testing.T) {
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
 		Name:  "session_id",
 		Value: "abc123",
-		URL:   env.server.URL + "/",
+		URL:   serverOf().URL + "/",
 	})
 
 	// Read it back
-	result, err := proto.NetworkGetCookies{Urls: []string{env.server.URL + "/"}}.Call(page)
+	result, err := proto.NetworkGetCookies{Urls: []string{serverOf().URL + "/"}}.Call(page)
 	if err != nil {
 		t.Fatalf("getCookies failed: %v", err)
 	}
@@ -1756,10 +1810,10 @@ func TestCookieSet_WithURL(t *testing.T) {
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
 		Name:  "url_cookie",
 		Value: "fromurl",
-		URL:   env.server.URL + "/somepath",
+		URL:   serverOf().URL + "/somepath",
 	})
 
-	result, err := proto.NetworkGetCookies{Urls: []string{env.server.URL + "/somepath"}}.Call(page)
+	result, err := proto.NetworkGetCookies{Urls: []string{serverOf().URL + "/somepath"}}.Call(page)
 	if err != nil {
 		t.Fatalf("getCookies failed: %v", err)
 	}
@@ -1847,7 +1901,7 @@ func TestCookieSet_DefaultsToCurrentPage(t *testing.T) {
 	}
 
 	// Read it back
-	result, infoErr := proto.NetworkGetCookies{Urls: []string{env.server.URL + "/"}}.Call(page)
+	result, infoErr := proto.NetworkGetCookies{Urls: []string{serverOf().URL + "/"}}.Call(page)
 	if infoErr != nil {
 		t.Fatalf("getCookies failed: %v", infoErr)
 	}
@@ -1936,10 +1990,10 @@ func TestCookieGet_ByName(t *testing.T) {
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
 		Name:  "find_me",
 		Value: "here",
-		URL:   env.server.URL + "/",
+		URL:   serverOf().URL + "/",
 	})
 
-	cookies := getCookiesFromBrowser(page, []string{env.server.URL + "/"})
+	cookies := getCookiesFromBrowser(page, []string{serverOf().URL + "/"})
 	val := ""
 	for _, c := range cookies {
 		if c.Name == "find_me" {
@@ -1957,13 +2011,13 @@ func TestCookieGet_All(t *testing.T) {
 	clearCookies(t, page)
 
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
-		Name: "c1", Value: "v1", URL: env.server.URL + "/",
+		Name: "c1", Value: "v1", URL: serverOf().URL + "/",
 	})
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
-		Name: "c2", Value: "v2", URL: env.server.URL + "/",
+		Name: "c2", Value: "v2", URL: serverOf().URL + "/",
 	})
 
-	cookies := getCookiesFromBrowser(page, []string{env.server.URL + "/"})
+	cookies := getCookiesFromBrowser(page, []string{serverOf().URL + "/"})
 	names := map[string]bool{}
 	for _, c := range cookies {
 		names[c.Name] = true
@@ -1978,10 +2032,10 @@ func TestCookieGet_JSON(t *testing.T) {
 	clearCookies(t, page)
 
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
-		Name: "json_test", Value: "jval", URL: env.server.URL + "/",
+		Name: "json_test", Value: "jval", URL: serverOf().URL + "/",
 	})
 
-	cookies := getCookiesFromBrowser(page, []string{env.server.URL + "/"})
+	cookies := getCookiesFromBrowser(page, []string{serverOf().URL + "/"})
 	out := formatCookiesJSON(cookies)
 	var parsed []map[string]interface{}
 	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
@@ -2046,11 +2100,11 @@ func TestCookieDelete_ByName(t *testing.T) {
 	clearCookies(t, page)
 
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
-		Name: "delete_me", Value: "gone", URL: env.server.URL + "/",
+		Name: "delete_me", Value: "gone", URL: serverOf().URL + "/",
 	})
 
 	// Verify it exists
-	cookies := getCookiesFromBrowser(page, []string{env.server.URL + "/"})
+	cookies := getCookiesFromBrowser(page, []string{serverOf().URL + "/"})
 	found := false
 	for _, c := range cookies {
 		if c.Name == "delete_me" {
@@ -2066,7 +2120,7 @@ func TestCookieDelete_ByName(t *testing.T) {
 	deleteCookieFromBrowser(page, "delete_me", "", "", "")
 
 	// Verify it's gone
-	cookies = getCookiesFromBrowser(page, []string{env.server.URL + "/"})
+	cookies = getCookiesFromBrowser(page, []string{serverOf().URL + "/"})
 	for _, c := range cookies {
 		if c.Name == "delete_me" {
 			t.Errorf("cookie delete_me should have been deleted")
@@ -2079,13 +2133,13 @@ func TestCookieDelete_WithDomain(t *testing.T) {
 	clearCookies(t, page)
 
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
-		Name: "scoped", Value: "v1", URL: env.server.URL + "/",
+		Name: "scoped", Value: "v1", URL: serverOf().URL + "/",
 	})
 
 	// Delete with domain filter
 	deleteCookieFromBrowser(page, "scoped", "127.0.0.1", "", "")
 
-	cookies := getCookiesFromBrowser(page, []string{env.server.URL + "/"})
+	cookies := getCookiesFromBrowser(page, []string{serverOf().URL + "/"})
 	for _, c := range cookies {
 		if c.Name == "scoped" {
 			t.Errorf("cookie scoped should have been deleted")
@@ -2098,10 +2152,10 @@ func TestCookieClear(t *testing.T) {
 	clearCookies(t, page)
 
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
-		Name: "a", Value: "1", URL: env.server.URL + "/",
+		Name: "a", Value: "1", URL: serverOf().URL + "/",
 	})
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
-		Name: "b", Value: "2", URL: env.server.URL + "/",
+		Name: "b", Value: "2", URL: serverOf().URL + "/",
 	})
 
 	// Clear all
@@ -2110,7 +2164,7 @@ func TestCookieClear(t *testing.T) {
 		t.Fatalf("clear cookies failed: %v", err)
 	}
 
-	cookies := getCookiesFromBrowser(page, []string{env.server.URL + "/"})
+	cookies := getCookiesFromBrowser(page, []string{serverOf().URL + "/"})
 	if len(cookies) != 0 {
 		t.Errorf("expected 0 cookies after clear, got %d", len(cookies))
 	}
@@ -2122,7 +2176,7 @@ func TestCookieClear_WithDomain(t *testing.T) {
 
 	// Set cookies on two different domains
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
-		Name: "keep", Value: "yes", URL: env.server.URL + "/",
+		Name: "keep", Value: "yes", URL: serverOf().URL + "/",
 	})
 	setCookieOnBrowser(page, &proto.NetworkCookieParam{
 		Name: "remove", Value: "bye", URL: "https://other.example.com/",
@@ -2132,7 +2186,7 @@ func TestCookieClear_WithDomain(t *testing.T) {
 	clearCookiesForDomain(page, "other.example.com")
 
 	// Cookie on test server should still exist
-	cookies := getCookiesFromBrowser(page, []string{env.server.URL + "/"})
+	cookies := getCookiesFromBrowser(page, []string{serverOf().URL + "/"})
 	found := false
 	for _, c := range cookies {
 		if c.Name == "keep" {
@@ -2946,7 +3000,7 @@ func TestStopVideo_DetectsGIFExtension(t *testing.T) {
 // TestMockResponse verifies that a hijack router installed on a page can
 // serve a canned response for a matching request, overriding the real server.
 func TestMockResponse(t *testing.T) {
-	page := env.browser.MustPage(env.server.URL + "/empty")
+	page := browserOf().MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() { page.MustClose() })
 	// Chrome 155: Fetch.enable issued while the navigation is still committing
 	// is silently dropped for that frame (the renderer's URLLoaderFactory is
@@ -2955,7 +3009,7 @@ func TestMockResponse(t *testing.T) {
 	page.MustWaitLoad()
 
 	router := page.HijackRequests()
-	pattern := env.server.URL + "/testfile.txt"
+	pattern := serverOf().URL + "/testfile.txt"
 	if err := router.Add(pattern, "", func(h *rod.Hijack) {
 		h.Response.SetHeader("Content-Type", "text/plain").SetBody("MOCKED")
 		h.Response.Payload().ResponseCode = 200
@@ -2986,12 +3040,12 @@ func TestMockResponse(t *testing.T) {
 // TestMockMethodFilter verifies that a mock only applies when the request
 // method matches, and other methods pass through to the real server.
 func TestMockMethodFilter(t *testing.T) {
-	page := env.browser.MustPage(env.server.URL + "/empty")
+	page := browserOf().MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() { page.MustClose() })
 	page.MustWaitLoad() // Chrome 155 commit race, see TestMockResponse
 
 	router := page.HijackRequests()
-	pattern := env.server.URL + "/testfile.txt"
+	pattern := serverOf().URL + "/testfile.txt"
 	if err := router.Add(pattern, "", func(h *rod.Hijack) {
 		if h.Request.Method() != "POST" {
 			h.ContinueRequest(&proto.FetchContinueRequest{})
@@ -3033,11 +3087,11 @@ func TestMockMethodFilter(t *testing.T) {
 // TestBlockRequest verifies that a fail-on-match handler blocks the request
 // client-side so the real server is never reached.
 func TestBlockRequest(t *testing.T) {
-	page := env.browser.MustPage(env.server.URL + "/empty")
+	page := browserOf().MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() { page.MustClose() })
 
 	router := page.HijackRequests()
-	pattern := env.server.URL + "/testfile.txt"
+	pattern := serverOf().URL + "/testfile.txt"
 	if err := router.Add(pattern, "", func(h *rod.Hijack) {
 		h.Response.Fail(proto.NetworkErrorReasonBlockedByClient)
 	}); err != nil {
@@ -3240,11 +3294,11 @@ func TestPagesPatternLive(t *testing.T) {
 		t.Skip("cannot resolve test binary")
 	}
 
-	urlA := env.server.URL + "/dash-alpha"
-	urlB := env.server.URL + "/dash-beta"
-	pageA := env.browser.MustPage(urlA)
+	urlA := serverOf().URL + "/dash-alpha"
+	urlB := serverOf().URL + "/dash-beta"
+	pageA := browserOf().MustPage(urlA)
 	t.Cleanup(func() { pageA.MustClose() })
-	pageB := env.browser.MustPage(urlB)
+	pageB := browserOf().MustPage(urlB)
 	t.Cleanup(func() { pageB.MustClose() })
 	pageA.MustWaitLoad()
 	pageB.MustWaitLoad()
@@ -3252,7 +3306,7 @@ func TestPagesPatternLive(t *testing.T) {
 	// expected original index of pageA (pages list order — other tests may
 	// have left pages open, so resolve dynamically)
 	idxA := -1
-	pages, err := env.browser.Pages()
+	pages, err := browserOf().Pages()
 	if err != nil {
 		t.Fatalf("list pages: %v", err)
 	}
@@ -3353,17 +3407,17 @@ func TestOpenReuseLive(t *testing.T) {
 		t.Skip("cannot resolve test binary")
 	}
 
-	deepURL := env.server.URL + "/reuse/deep/page"
-	deep := env.browser.MustPage(deepURL)
+	deepURL := serverOf().URL + "/reuse/deep/page"
+	deep := browserOf().MustPage(deepURL)
 	t.Cleanup(func() { deep.MustClose() })
-	other := env.browser.MustPage(env.server.URL + "/form")
+	other := browserOf().MustPage(serverOf().URL + "/form")
 	t.Cleanup(func() { other.MustClose() })
 	deep.MustWaitLoad()
 	other.MustWaitLoad()
 
 	// resolve deep's index in the pages list (targets order)
 	deepIdx := -1
-	pages, err := env.browser.Pages()
+	pages, err := browserOf().Pages()
 	if err != nil {
 		t.Fatalf("list pages: %v", err)
 	}
@@ -3405,7 +3459,7 @@ func TestOpenReuseLive(t *testing.T) {
 	}
 
 	// Tier 2: prefix attaches to the deeper page (arrow in output)
-	out, saved := runOpen(env.server.URL + "/reuse")
+	out, saved := runOpen(serverOf().URL + "/reuse")
 	if !strings.Contains(out, "reuse: page [") || !strings.Contains(out, "→") {
 		t.Errorf("tier-2 prefix reuse should print 'reuse: page [i] <url> → <taburl>': %q", out)
 	}
@@ -3656,13 +3710,13 @@ func TestConsoleCollectorLive(t *testing.T) {
 // target ID even as indices shift, and closing one adjusts the active index.
 func TestPagesByTargetID(t *testing.T) {
 	// Open three pages
-	p1 := env.browser.MustPage("about:blank")
+	p1 := browserOf().MustPage("about:blank")
 	t.Cleanup(func() { p1.MustClose() })
-	p2 := env.browser.MustPage("about:blank") // closed inside the test
-	p3 := env.browser.MustPage("about:blank")
+	p2 := browserOf().MustPage("about:blank") // closed inside the test
+	p3 := browserOf().MustPage("about:blank")
 	t.Cleanup(func() { p3.MustClose() })
 
-	pages, err := env.browser.Pages()
+	pages, err := browserOf().Pages()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3683,7 +3737,7 @@ func TestPagesByTargetID(t *testing.T) {
 	// Close the middle page, verify the last page is still findable by its
 	// stable target ID despite the index shift
 	p2.MustClose()
-	pages, err = env.browser.Pages()
+	pages, err = browserOf().Pages()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3701,10 +3755,10 @@ func TestPagesByTargetID(t *testing.T) {
 // logic from cmdClosePage: closing a page BEFORE the active one shifts the
 // active index down; closing the active one falls back to an adjacent page.
 func TestClosePageActiveIndexAdjust(t *testing.T) {
-	p1 := env.browser.MustPage("about:blank") // closed inside the test
-	p2 := env.browser.MustPage("about:blank")
+	p1 := browserOf().MustPage("about:blank") // closed inside the test
+	p2 := browserOf().MustPage("about:blank")
 	t.Cleanup(func() { p2.MustClose() })
-	p3 := env.browser.MustPage("about:blank") // closed inside the test
+	p3 := browserOf().MustPage("about:blank") // closed inside the test
 
 	// NB: CDP Target.getTargets order is NOT guaranteed to be creation order
 	// nor stable across calls (flaky with system Chrome 155 — found while
@@ -3713,7 +3767,7 @@ func TestClosePageActiveIndexAdjust(t *testing.T) {
 	// not index arithmetic across two snapshots. The index-shift logic itself
 	// lives in cmdClosePage and operates on ONE snapshot, where it is sound.
 	hasTarget := func(tid proto.TargetTargetID) bool {
-		pages, err := env.browser.Pages()
+		pages, err := browserOf().Pages()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3725,7 +3779,7 @@ func TestClosePageActiveIndexAdjust(t *testing.T) {
 		return false
 	}
 
-	before, _ := env.browser.Pages()
+	before, _ := browserOf().Pages()
 	if !hasTarget(p1.TargetID) || !hasTarget(p3.TargetID) {
 		t.Fatal("p1/p3 not found before close")
 	}
@@ -3746,7 +3800,7 @@ func TestClosePageActiveIndexAdjust(t *testing.T) {
 	if !hasTarget(p2.TargetID) {
 		t.Fatal("p2 not found after closing p1 and p3")
 	}
-	after, _ := env.browser.Pages()
+	after, _ := browserOf().Pages()
 	if len(after) != len(before)-2 {
 		t.Errorf("page count %d after closes, want %d", len(after), len(before)-2)
 	}
@@ -3983,7 +4037,7 @@ func TestPairRequestEntries(t *testing.T) {
 // TestDialogArmFirst verifies the arm-first dialog pattern: handler armed on
 // a fresh connection BEFORE the dialog opens, dialog handled, page unblocked.
 func TestDialogArmFirst(t *testing.T) {
-	page := env.browser.MustPage(env.server.URL + "/empty")
+	page := browserOf().MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() {
 		// Guarded close: after cross-connection dialog handling, the page
 		// context may be canceled — tolerate close failures here.
@@ -4037,7 +4091,7 @@ func TestDialogArmFirst(t *testing.T) {
 
 // TestScreenshotFullPage verifies full-page capture is taller than viewport.
 func TestScreenshotFullPage(t *testing.T) {
-	page := env.browser.MustPage(env.server.URL + "/empty")
+	page := browserOf().MustPage(serverOf().URL + "/empty")
 	page.MustWaitLoad()
 	t.Cleanup(func() { page.MustClose() })
 	page.MustEval(`() => { document.body.style.height = '3000px'; return true; }`)
@@ -4079,7 +4133,7 @@ func TestRequestCollectorLive(t *testing.T) {
 		t.Skip("cannot resolve test binary")
 	}
 	// Fresh page; collector subscribes to its target BEFORE navigation
-	page := env.browser.MustPage("about:blank")
+	page := browserOf().MustPage("about:blank")
 	t.Cleanup(func() { page.MustClose() })
 	cmd := exec.Command(exe, "-test.run=TestRequestCollectorLive", "--",
 		"_requests", testBrowserURL, string(page.TargetID), logPath)
@@ -4104,7 +4158,7 @@ func TestRequestCollectorLive(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	// Navigate — fires document + subresource requests on the subscribed target
-	page.Navigate(env.server.URL + "/form")
+	page.Navigate(serverOf().URL + "/form")
 	page.MustWaitLoad()
 	time.Sleep(1 * time.Second)
 
@@ -4286,7 +4340,7 @@ func TestResourceCachedBody(t *testing.T) {
 	page := navigateTo(t, "/testfile.txt")
 	// wait until resource is loaded
 	time.Sleep(300 * time.Millisecond)
-	data, err := page.GetResource(env.server.URL + "/testfile.txt")
+	data, err := page.GetResource(serverOf().URL + "/testfile.txt")
 	if err != nil {
 		t.Fatalf("GetResource failed: %v", err)
 	}
@@ -4298,7 +4352,7 @@ func TestResourceCachedBody(t *testing.T) {
 // TestNavigationHistory verifies GetNavigationHistory after two navigations.
 func TestNavigationHistory(t *testing.T) {
 	page := navigateTo(t, "/")
-	page.Navigate(env.server.URL + "/form")
+	page.Navigate(serverOf().URL + "/form")
 	page.MustWaitLoad()
 	h, err := proto.PageGetNavigationHistory{}.Call(page)
 	if err != nil {
@@ -4377,13 +4431,13 @@ func TestDragRealMouse(t *testing.T) {
 }
 
 func TestOnloadEvalOnNewDocument(t *testing.T) {
-	page := env.browser.MustPage("about:blank")
+	page := browserOf().MustPage("about:blank")
 	t.Cleanup(func() { page.MustClose() })
 	_, err := page.EvalOnNewDocument(`window.__onloadRan = true`)
 	if err != nil {
 		t.Fatalf("EvalOnNewDocument failed: %v", err)
 	}
-	page.Navigate(env.server.URL + "/empty")
+	page.Navigate(serverOf().URL + "/empty")
 	page.MustWaitLoad()
 	res, err := page.Eval(`() => window.__onloadRan === true`)
 	if err != nil {
@@ -4396,7 +4450,7 @@ func TestOnloadEvalOnNewDocument(t *testing.T) {
 
 func TestWaitPageDetectsNew(t *testing.T) {
 	page := navigateTo(t, "/empty")
-	before, _ := env.browser.Pages()
+	before, _ := browserOf().Pages()
 	known := map[proto.TargetTargetID]bool{}
 	for _, p := range before {
 		known[p.TargetID] = true
@@ -4407,7 +4461,7 @@ func TestWaitPageDetectsNew(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	var found *rod.Page
 	for time.Now().Before(deadline) {
-		pages, _ := env.browser.Pages()
+		pages, _ := browserOf().Pages()
 		for _, p := range pages {
 			if !known[p.TargetID] {
 				found = p
@@ -4443,7 +4497,7 @@ func TestWaitRequestIdleExclude(t *testing.T) {
 }
 
 func TestHTMLFullIncludesIframe(t *testing.T) {
-	page := env.browser.MustPage(env.server.URL + "/empty")
+	page := browserOf().MustPage(serverOf().URL + "/empty")
 	t.Cleanup(func() { page.MustClose() })
 	page.MustEval(`() => {
 		const f = document.createElement('iframe');

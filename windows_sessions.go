@@ -140,16 +140,7 @@ func listSessions() []sessionInfo {
 func cmdSessions(args []string) {
 	// `rodney sessions prune` removes dirs of DEAD sessions (never a live one).
 	if len(args) > 0 && args[0] == "prune" {
-		removed := 0
-		for _, si := range listSessions() {
-			if si.Alive {
-				continue
-			}
-			if err := os.RemoveAll(si.Dir); err == nil {
-				removed++
-			}
-		}
-		fmt.Printf("Pruned %d dead session dir(s)\n", removed)
+		fmt.Printf("Pruned %d dead session dir(s)\n", pruneDeadSessionDirs())
 		return
 	}
 	list := listSessions()
@@ -213,4 +204,20 @@ func minimizeLaunchedWindow(debugURL string) error {
 		return err
 	}
 	return nil
+}
+
+// pruneDeadSessionDirs removes session dirs whose Chrome PID no longer
+// answers — never a live one. Called by `sessions prune` and by every
+// `start` (the natural GC point, same as sweepOrphans). Returns the count.
+func pruneDeadSessionDirs() int {
+	removed := 0
+	for _, si := range listSessions() {
+		if si.Alive {
+			continue
+		}
+		if err := os.RemoveAll(si.Dir); err == nil {
+			removed++
+		}
+	}
+	return removed
 }

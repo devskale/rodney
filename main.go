@@ -44,7 +44,7 @@ var helpText string
 // version is the devskale fork version. Overridable via -ldflags "-X main.version=..."
 // for tagged releases, but the default keeps fork builds distinguishable from
 // upstream (which reports plain "dev").
-var version = "0.13.3" // devskale fork
+var version = "0.13.4" // devskale fork
 
 // scopeMode determines whether to use a local or global state directory.
 type scopeMode int
@@ -1333,6 +1333,11 @@ func cmdStart(args []string) {
 	// is the natural collection point. Never touches a browser referenced by
 	// a live state.json (own or other sessions') — except by TTL, see below.
 	sweepOrphans()
+	// Same collection point for session DIRS: sweepOrphans kills processes,
+	// but a killed session leaves ~/.rodney-sessions/<name>/ behind — 59 dead
+	// dirs / 6.5 GB were found on 2026-12-06. Prune dead dirs here (never a
+	// live one: a dir whose state.json PID answers is left alone).
+	pruneDeadSessionDirs()
 
 	// Session cap (fork skale): each named session is a full Chromium at
 	// 100-500 MB. Without a cap, `--session x start` in a loop is how a machine
