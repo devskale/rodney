@@ -89,6 +89,9 @@ launch flag. Offscreen parking is NOT used: the macOS window manager clamps
 rodney --session perf start            # own Chrome + own state (~/.rodney-sessions/perf/)
 rodney --session perf open https://x   # every command takes --session first
 rodney --session perf stop
+
+export RODNEY_SESSION=perf             # or once per script / agent pane —
+rodney start; rodney open https://x    # every call is routed, no flag needed
 ```
 
 Parallel sessions never step on each other's active page or Chrome. Without
@@ -572,6 +575,9 @@ This pattern is useful in CI — run Rodney as a post-deploy check, an accessibi
 | Environment Variable | Default | Description |
 |---|---|---|
 | `RODNEY_HOME` | `~/.rodney` | Data directory for state and Chrome profile |
+| `RODNEY_SESSION` | (none) | Named session for every command without typing `--session` — scripts and agent panes export it once. `--session` on the command line wins |
+| `RODNEY_MAX_SESSIONS` | `6` | Cap on concurrent LIVE named sessions; `0` disables |
+| `RODNEY_TRUE_HEADLESS` | unset | `1` = plain `--headless` on macOS (CI containers). Unset = app-mode window, started minimized (TAL-safe, no screen, no focus) |
 | `ROD_CHROME_BIN` | auto | Path to Chrome/Chromium binary (falls back to `ROD_CHROME_BIN`) |
 | `ROD_TIMEOUT` | `30` | Default timeout in seconds for element queries (falls back to `ROD_TIMEOUT`) |
 | `HTTPS_PROXY` / `HTTP_PROXY` | (none) | Authenticated proxy auto-detected on start |

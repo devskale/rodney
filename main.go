@@ -44,7 +44,7 @@ var helpText string
 // version is the devskale fork version. Overridable via -ldflags "-X main.version=..."
 // for tagged releases, but the default keeps fork builds distinguishable from
 // upstream (which reports plain "dev").
-var version = "0.13.2" // devskale fork
+var version = "0.13.3" // devskale fork
 
 // scopeMode determines whether to use a local or global state directory.
 type scopeMode int
@@ -103,6 +103,16 @@ func extractScopeArgs(args []string) (scopeMode, string, []string) {
 		}
 	}
 	return mode, session, filtered
+}
+
+// resolveSessionName: --session wins, RODNEY_SESSION is the environment
+// default (scripts and agent panes export it once and never touch the shared
+// global browser by accident). Same precedence as every CLI flag vs env.
+func resolveSessionName(flagSession string) string {
+	if flagSession != "" {
+		return flagSession
+	}
+	return os.Getenv("RODNEY_SESSION")
 }
 
 // resolveStateDir determines the state directory based on scope mode and working directory.
@@ -971,7 +981,11 @@ func main() {
 	}
 
 	wd, _ := os.Getwd()
-	sessionName = session
+	// --session wins; RODNEY_SESSION is the environment default. Scripts and
+	// agent panes export it once and never touch the shared global browser
+	// by accident (klark0's rodney-login.sh grew a shell array for exactly
+	// this — the tool should own it). Same precedence as every CLI flag vs env.
+	sessionName = resolveSessionName(session)
 	activeStateDir = resolveStateDir(mode, wd)
 
 	cmd := cleanedArgs[0]

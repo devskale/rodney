@@ -94,3 +94,19 @@ func TestWatch_NoSessionFails(t *testing.T) {
 		t.Errorf("unwatch without session must fail")
 	}
 }
+
+// TestResolveSessionName: --session beats RODNEY_SESSION; env alone routes;
+// neither → "" (the shared global browser, the thing agents should avoid).
+func TestResolveSessionName(t *testing.T) {
+	t.Setenv("RODNEY_SESSION", "from-env")
+	if got := resolveSessionName("from-flag"); got != "from-flag" {
+		t.Errorf("flag must win, got %q", got)
+	}
+	if got := resolveSessionName(""); got != "from-env" {
+		t.Errorf("env must be the default, got %q", got)
+	}
+	t.Setenv("RODNEY_SESSION", "")
+	if got := resolveSessionName(""); got != "" {
+		t.Errorf("no flag, no env → global, got %q", got)
+	}
+}
